@@ -997,15 +997,10 @@ making iceberg-java's decisions. The parity tests write the same rows through bo
 compare each data file's committed value, null and NaN counts and lower and upper bounds, field by
 field, for booleans, integers, floats, decimals, dates, timestamps, strings, binary, `fixed(N)`,
 columns that are all NULL, fields of structs, and fields of lists and maps on Iceberg 1.8 (later
-versions keep no metrics for them), under each metrics mode and after schema changes. Two
-footer-derived values can still differ from what iceberg-java's _writer-tracked_ state would have
-recorded, and both are analyzed safe:
+versions keep no metrics for them), under each metrics mode and after schema changes. One
+footer-derived value can still differ from what iceberg-java's _writer-tracked_ state would have
+recorded, and it is analyzed safe:
 
-- Float/double bounds involving zero may differ in sign: parquet-rs normalises footer
-  statistics to min `-0.0` / max `+0.0` (the parquet-format recommendation), while
-  iceberg-java's writer-tracked bounds preserve the exact sign it saw. The footer-derived
-  manifest bounds inherit the normalised values — a strictly conservative widening that cannot
-  change pruning decisions.
 - On Iceberg 1.9+, manifest `value_counts` / `null_value_counts` for float/double columns
   nested under a nullable struct count rows whose parent struct is null (they come from the
   parquet footer), while iceberg-java's writer-tracked counts do not. The footer counts are the

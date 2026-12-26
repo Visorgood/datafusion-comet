@@ -3657,32 +3657,18 @@ class CometIcebergWriteActionSuite
       .toMap
   }
 
-  /**
-   * parquet-rs writes the zero bounds of a float or double chunk as -0.0 (lower) and +0.0
-   * (upper), where iceberg-java keeps the sign it saw. The user guide lists this under "Accepted
-   * divergences" because it only widens the range. This accepts that widening and nothing else.
-   */
-  private def isWidenedZero(
+  /** Whether `bytes` hold a float or double zero with the given sign. */
+  private def isSignedZero(
       icebergType: AnyRef,
-      metric: String,
-      nativeBound: Array[Byte],
-      javaBound: Array[Byte]): Boolean = {
-    def zero(bytes: Array[Byte]): Option[Double] = {
-      val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-      (String.valueOf(icebergType), bytes.length) match {
-        case ("float", 4) => Some(buffer.getFloat.toDouble).filter(_ == 0.0)
-        case ("double", 8) => Some(buffer.getDouble).filter(_ == 0.0)
-        case _ => None
-      }
+      bytes: Array[Byte],
+      negative: Boolean): Boolean = {
+    val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    val value = (String.valueOf(icebergType), bytes.length) match {
+      case ("float", 4) => Some(buffer.getFloat.toDouble)
+      case ("double", 8) => Some(buffer.getDouble)
+      case _ => None
     }
-    (zero(nativeBound), zero(javaBound)) match {
-      case (Some(n), Some(j)) =>
-        val nativeNegative = java.lang.Double.compare(n, 0.0) < 0
-        val javaNegative = java.lang.Double.compare(j, 0.0) < 0
-        if (metric == "lower_bounds") nativeNegative && !javaNegative
-        else !nativeNegative && javaNegative
-      case _ => false
-    }
+    value.exists(v => v == 0.0 && (java.lang.Double.compare(v, 0.0) < 0) == negative)
   }
 
   /**
@@ -3729,10 +3715,7 @@ class CometIcebergWriteActionSuite
         (nm.keySet ++ jm.keySet).toSeq.sorted.flatMap { field =>
           val icebergType = types.getOrElse(field, null)
           (nm.get(field), jm.get(field)) match {
-            case (Some(nb), Some(jb))
-                if java.util.Arrays
-                  .equals(nb, jb) || isWidenedZero(icebergType, metric, nb, jb) =>
-              None
+            case (Some(nb), Some(jb)) if java.util.Arrays.equals(nb, jb) => None
             case (nb, jb) =>
               Some(
                 MetricsMismatch(
@@ -3859,11 +3842,10 @@ class CometIcebergWriteActionSuite
     withIcebergCatalog { _ =>
       // `f` and `d` hold NaN, infinities, the smallest subnormal, the largest finite value and
       // both zeros among ordinary values. A +0.0 is every file's lower bound in `f0` and `d0`,
-      // and a -0.0 every file's upper bound in `fn0` and `dn0`: there the native writer commits
-      // the widened zero that the user guide lists under "Accepted divergences". `fnan` holds
-      // only NaN and NULL, so it has no bounds. The native writer tracks NaN counts and bounds
-      // for every float and double column, and the metrics modes of `fcounts` and `dnone` must
-      // apply to them as they do in iceberg-java.
+      // and a -0.0 every file's upper bound in `fn0` and `dn0`; both writers must keep the sign
+      // of these zeros. `fnan` holds only NaN and NULL, so it has no bounds. The native writer
+      // tracks NaN counts and bounds for every float and double column, and the metrics modes of
+      // `fcounts` and `dnone` must apply to them as they do in iceberg-java.
       def values(t: String, min: String, max: String) =
         s"""CASE WHEN id % 31 = 0 THEN NULL
           WHEN id % 29 = 0 THEN CAST('NaN' AS $t)
@@ -3929,24 +3911,25 @@ class CometIcebergWriteActionSuite
         }
       }
 
-      // The check accepted the widened zeros; make sure each file had them to accept.
+      // The parity check compares the zero bounds; also check their values, so that each file
+      // has a signed zero to compare.
       val nativeFiles = dataFileMetrics("pf_floats_native")
       val types = icebergFields("pf_floats_jvm").values.toMap
       for {
         (file, javaFile) <- files
-        (field, metric) <- Seq(
-          "f0" -> "lower_bounds",
-          "d0" -> "lower_bounds",
-          "fn0" -> "upper_bounds",
-          "dn0" -> "upper_bounds")
+        (field, metric, negative) <- Seq(
+          ("f0", "lower_bounds", false),
+          ("d0", "lower_bounds", false),
+          ("fn0", "upper_bounds", true),
+          ("dn0", "upper_bounds", true))
+        (writer, bound) <- Seq(
+          "native" -> nativeFiles(file).bounds(metric)(field),
+          "iceberg-java" -> javaFile.bounds(metric)(field))
       } {
-        val nativeBound = nativeFiles(file).bounds(metric)(field)
-        val javaBound = javaFile.bounds(metric)(field)
         assert(
-          isWidenedZero(types(field), metric, nativeBound, javaBound),
-          s"expected a widened zero for $file $field $metric: native " +
-            s"${describeBound(types(field), nativeBound)}, iceberg-java " +
-            describeBound(types(field), javaBound))
+          isSignedZero(types(field), bound, negative),
+          s"expected ${if (negative) "-0.0" else "+0.0"} as the $metric of $field in $file " +
+            s"from $writer, got ${describeBound(types(field), bound)}")
       }
     }
   }
